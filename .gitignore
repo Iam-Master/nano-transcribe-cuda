@@ -1,0 +1,12 @@
+# Keep local recordings, models, transcripts, builds and credentials out by default.
+/*
+!/.gitignore
+!/.gitattributes
+!/LICENSE
+!/README.md
+!/asr_runner.cpp
+!/prepare_engines.py
+!/fetch_models.py
+!/setup.cmd
+!/run.cmd
+!/build.cmd
