@@ -2,6 +2,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,11 +38,31 @@ static constexpr int H2D = 1;
 static constexpr int D2H = 2;
 static constexpr int D2D = 3;
 
+// Paths stay UTF-16 inside the program; messages are printed as UTF-8.
+static std::string utf8(const fs::path& path) {
+    const std::wstring& w = path.native();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)std::max(n, 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
 static inline size_t al256(size_t n) { return (n + 255) & ~size_t(255); }
+
+static const char* cuda_hint(int rc) {
+    switch (rc) {
+        case 2: return "Not enough free GPU memory. Close other programs that use the GPU and retry.";
+        case 35: return "The NVIDIA driver is too old for CUDA 12.4. Update the driver and retry.";
+        case 100: return "No NVIDIA GPU was found.";
+        case 209: return "The generated kernels do not support this GPU.";
+        default: return nullptr;
+    }
+}
 
 static void ck(int rc, const char* what) {
     if (rc != 0) {
         fprintf(stderr, "FATAL: %s failed with code %d\n", what, rc);
+        if (const char* hint = cuda_hint(rc)) fprintf(stderr, "%s\n", hint);
         std::exit(1);
     }
 }
@@ -232,7 +253,7 @@ struct JsonParser {
 
 static std::string read_text_file(const fs::path& path) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("Failed to open text file: " + path.string());
+    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("Failed to open text file: " + utf8(path));
     LARGE_INTEGER sz{};
     GetFileSizeEx(h, &sz);
     std::string out((size_t)sz.QuadPart, '\0');
@@ -242,7 +263,7 @@ static std::string read_text_file(const fs::path& path) {
         DWORD chunk = (DWORD)std::min<size_t>(out.size() - off, 64 * 1024 * 1024);
         if (!ReadFile(h, out.data() + off, chunk, &got, nullptr) || got == 0) {
             CloseHandle(h);
-            throw std::runtime_error("Failed reading text file: " + path.string());
+            throw std::runtime_error("Failed reading text file: " + utf8(path));
         }
         off += got;
     }
@@ -281,7 +302,7 @@ struct RawBuf {
 
 static RawBuf read_binary_exact(const fs::path& path, size_t expected_bytes) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("Failed to open binary file: " + path.string());
+    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("Failed to open binary file: " + utf8(path));
     RawBuf buf(expected_bytes);
     size_t off = 0;
     while (off < expected_bytes) {
@@ -289,7 +310,7 @@ static RawBuf read_binary_exact(const fs::path& path, size_t expected_bytes) {
         DWORD got = 0;
         if (!ReadFile(h, buf.data() + off, want, &got, nullptr) || got == 0) {
             CloseHandle(h);
-            throw std::runtime_error("Short read on " + path.string());
+            throw std::runtime_error("Short read on " + utf8(path));
         }
         off += got;
     }
@@ -453,7 +474,7 @@ struct CudaApi {
         SetDllDirectoryW(chosen.c_str());
 
         h_rt = LoadLibraryExW((chosen / "cudart64_12.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        h_cu = LoadLibraryA("nvcuda.dll");
+        h_cu = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!h_rt || !h_cu) throw std::runtime_error("Failed to load CUDA/nvcuda DLLs");
 
         load_sym(h_rt, "cudaSetDevice", cudaSetDevice);
@@ -674,7 +695,7 @@ static void* load_kernel_module(const fs::path& engines_dir) {
 
 static RawBuf read_wav_int16(const fs::path& path) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open WAV: " + path.string());
+    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open WAV: " + utf8(path));
     LARGE_INTEGER fsz{};
     GetFileSizeEx(h, &fsz);
     if (fsz.QuadPart < 44) { CloseHandle(h); throw std::runtime_error("WAV too small"); }
@@ -698,8 +719,9 @@ static RawBuf read_wav_int16(const fs::path& path) {
         uint32_t csize = 0;
         std::memcpy(&csize, chdr + 4, 4);
         if (std::memcmp(chdr, "fmt ", 4) == 0) {
+            if (csize < 16 || csize > 65536) { CloseHandle(h); throw std::runtime_error("Invalid WAV fmt chunk"); }
             std::vector<uint8_t> fbuf(csize);
-            if (csize < 16 || !ReadFile(h, fbuf.data(), csize, &got, nullptr) || got != csize) {
+            if (!ReadFile(h, fbuf.data(), csize, &got, nullptr) || got != csize) {
                 CloseHandle(h); throw std::runtime_error("Invalid WAV fmt chunk");
             }
             std::memcpy(&fmt_tag, fbuf.data() + 0, 2);
@@ -709,7 +731,16 @@ static RawBuf read_wav_int16(const fs::path& path) {
             got_fmt = true;
             if (csize & 1) { LARGE_INTEGER z{}; z.QuadPart = 1; SetFilePointerEx(h, z, nullptr, FILE_CURRENT); }
         } else if (std::memcmp(chdr, "data", 4) == 0) {
-            size_t tot = (size_t)(csize / 2) * 2;
+            // Streamed WAVs carry a placeholder size, so never read past the end of the file.
+            LARGE_INTEGER zero{}, pos{}, end{};
+            if (!SetFilePointerEx(h, zero, &pos, FILE_CURRENT) || !GetFileSizeEx(h, &end)) {
+                CloseHandle(h); throw std::runtime_error("Cannot read WAV size");
+            }
+            uint64_t left = (uint64_t)std::max<LONGLONG>(0, end.QuadPart - pos.QuadPart);
+            if (csize > left && csize < 0xFFFFFF00u && csize < 0x7FFFFF00u) {
+                fprintf(stderr, "Warning: the WAV ends early. Transcribing the audio that is present.\n");
+            }
+            size_t tot = (size_t)(std::min<uint64_t>(csize, left) / 2) * 2;
             samples.alloc(tot);
             size_t off = 0;
             uint8_t* dst = samples.data();
@@ -1687,6 +1718,7 @@ static std::vector<float> gpu_silero_vad_probs(
     return probs;
 }
 
+// Segmentation rules follow Silero VAD's get_speech_timestamps (MIT). See THIRD_PARTY_NOTICES.md.
 static std::vector<std::pair<int64_t, int64_t>> get_speech_timestamps(const std::vector<float>& probs, int64_t total_samples) {
     constexpr int window = 512;
     const int64_t min_speech_samples = SR * 250 / 1000;
@@ -1867,7 +1899,8 @@ static void write_outputs(const fs::path& out_path, const std::string& text,
     if (!ft) throw std::runtime_error("Cannot write timings file.");
 }
 
-int main(int argc, char** argv) {
+static int run(const std::vector<std::wstring>& argv) {
+    const int argc = (int)argv.size();
     using clk = std::chrono::steady_clock;
     auto T0 = clk::now();
     auto elapsed_s = [&](clk::time_point since) {
@@ -1875,22 +1908,27 @@ int main(int argc, char** argv) {
     };
 
     try {
-        if (const char* mk1 = std::getenv("ASR_TEST_MAX_K1")) g_max_k1 = std::max(8, std::atoi(mk1));
         bool prof = (std::getenv("ASR_PROFILE") != nullptr);
         // Support both <gguf> <wav> <out> and [nano] <gguf> <wav> <out>
-        int off = (argc >= 5 && std::string(argv[1]) == "nano") ? 2 : 1;
+        int off = (argc >= 5 && argv[1] == L"nano") ? 2 : 1;
         if (argc - off < 3) {
             fprintf(stderr, "Usage: asr_runner.exe [nano] <gguf_path> <input_wav> <output_txt>\n");
             return 2;
         }
-        fs::path gguf_path = fs::absolute(argv[off]);
-        fs::path wav_path = argv[off + 1];
-        fs::path out_path = argv[off + 2];
+        fs::path gguf_path = fs::absolute(fs::path(argv[off]));
+        fs::path wav_path = fs::absolute(fs::path(argv[off + 1]));
+        fs::path out_path = fs::absolute(fs::path(argv[off + 2]));
         if (!fs::is_regular_file(wav_path)) throw std::runtime_error("Input WAV not found.");
         if (!fs::is_regular_file(gguf_path)) throw std::runtime_error("Model not found. Run setup.cmd first.");
+        if (!fs::is_directory(out_path.parent_path())) throw std::runtime_error("Output folder not found: " + utf8(out_path.parent_path()));
 
-        wchar_t exe_w[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe_w, MAX_PATH);
+        std::wstring exe_w(MAX_PATH, L'\0');
+        for (;;) {
+            DWORD n = GetModuleFileNameW(nullptr, &exe_w[0], (DWORD)exe_w.size());
+            if (n == 0) throw std::runtime_error("Cannot locate the program folder.");
+            if (n < exe_w.size()) { exe_w.resize(n); break; }
+            exe_w.resize(exe_w.size() * 2);
+        }
         fs::path sol_dir = fs::path(exe_w).parent_path();
         fs::path engines_dir = sol_dir / "engines";
         const char* vad_env = std::getenv("ASR_VAD_GGUF");
@@ -2239,4 +2277,17 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: %s\n", e.what());
         return 1;
     }
+}
+
+int main() {
+    // The narrow argv loses characters outside the system code page, so read the UTF-16 command line.
+    int argc = 0;
+    LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wide) {
+        fprintf(stderr, "ERROR: Cannot read the command line.\n");
+        return 1;
+    }
+    std::vector<std::wstring> argv(wide, wide + argc);
+    LocalFree(wide);
+    return run(argv);
 }

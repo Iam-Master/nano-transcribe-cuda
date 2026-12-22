@@ -1,14 +1,14 @@
 # Nano Transcribe CUDA
 
-A Windows command-line engine for transcribing English audio locally with [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). It uses the same pretrained Nano model with a native C++ runner and custom CUDA kernels.
+A Windows command-line engine for transcribing English audio locally with [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). It runs the same pretrained Nano model with a native C++ runner and custom CUDA kernels. This is an unofficial project. It is not affiliated with or endorsed by Cohere, NVIDIA, Handy or Silero.
 
-**Two hours of audio in 6.437 seconds** on an RTX 3050 Laptop GPU in the original benchmark. The release build also produced the same transcript in a separate test. [See results and limits](#benchmark).
+**Two hours of audio in 6.437 seconds** on an RTX 3050 Laptop GPU in the original benchmark. The current release build took 6.247 seconds and produced the same transcript. [See results and limits](#benchmark).
 
 [Download the Windows x64 release](https://github.com/Iam-Master/nano-transcribe-cuda/releases/latest) · [Build from source](#build-from-source) · [License](LICENSE)
 
 ## Quick start
 
-Tested on Windows 11 x64 with Python 3.12, an NVIDIA RTX 3050 Laptop GPU (4 GB) and a CUDA 12.4-compatible driver. The kernels target compute capability 8.6. Other GPUs are unverified. There is no CPU fallback.
+Tested on Windows 11 x64 with Python 3.12, an NVIDIA RTX 3050 Laptop GPU (4 GB) and a CUDA 12.4-compatible driver (551.61 or newer). The two-hour test used about 2 GB of GPU memory. It needs an NVIDIA RTX 30 series or newer GPU (compute capability 8.6 or higher). Only the RTX 3050 has been tested. Older NVIDIA cards, AMD and Intel GPUs are not supported, and there is no CPU fallback.
 
 1. Download `nano-transcribe-cuda-windows-x64.zip` from Releases and extract it to a writable folder. The included executable is unsigned. Compare the ZIP's SHA-256 with the published checksum.
 2. Install 64-bit Python 3.12 if needed. Check that `python --version` shows 3.12.
@@ -18,7 +18,7 @@ Tested on Windows 11 x64 with Python 3.12, an NVIDIA RTX 3050 Laptop GPU (4 GB) 
 .\setup.cmd
 ```
 
-Setup creates a local Python environment, installs NumPy and PyTorch with CUDA 12.4, checks the GPU, verifies both model downloads by SHA-256 and prepares the engine. The first setup requires internet access. Keep the generated folders in place.
+Setup creates a local Python environment, installs NumPy and PyTorch with CUDA 12.4, checks the GPU, verifies both model downloads by SHA-256 and prepares the engine. The first setup requires internet access. If a download is interrupted, run `setup.cmd` again. Keep the generated folders in place.
 
 Copy an English **16 kHz, mono, signed 16-bit PCM WAV** into the folder, then run
 
@@ -37,7 +37,7 @@ After setup, transcription runs locally. No API key, cloud transcription service
 ## How the engine works
 
 - GPU voice activity detection finds pauses and divides speech into chunks of up to 28 seconds.
-- Custom CUDA kernels compute spectral features and run a packed INT8 encoder that skips padding.
+- Custom CUDA kernels compute spectral features and run a packed INT8 encoder that skips padding. Setup converts the Q8_0 weights to the engine's own INT8 layout.
 - The decoder batches up to 384 chunks and replays CUDA graphs. The two-hour test fit in one batch of 339 chunks.
 - The Windows runner overlaps file reads and GPU work. Python prepares the weights and kernels, then the native executable reuses them. Keep the Python environment because it supplies CUDA runtime libraries.
 
@@ -50,7 +50,11 @@ The original comparison used one two-hour English podcast, the same Nano Q8_0 we
 | [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) 0.6.0, Vulkan, CPU speech detection, sequential chunks | 146.860 s | 3.347% |
 | Optimized C++ and CUDA engine | 6.437 s | 3.342% |
 
-**22.8× faster on this recording.** In a separate release-build check, three runs took 7.244, 7.499 and 8.223 seconds. All three produced byte-identical text to the original optimized output. Performance varies with hardware, workload and recording length. The small error-rate difference on one recording does not establish a general accuracy improvement.
+**22.8× faster on this recording.** The v0.1.1 release build took 6.220, 6.247 and 7.281 seconds (median 6.247). An earlier check of v0.1.0 took 7.244, 7.499 and 8.223 seconds (median 7.499), so expect timing to vary between sessions. Every run produced byte-identical text to the original optimized output.
+
+On a second, shorter recording, transcribe.cpp took 26.771 s and this engine 1.566 s (17.1× faster), both with a 2.408% word error rate.
+
+Word error rate was computed with [jiwer](https://github.com/jitsi/jiwer) after OpenAI Whisper's English text normalizer, against a 21,006-word reference for the two-hour recording. Performance varies with hardware, workload and recording length. The small error-rate difference on one recording does not establish a general accuracy improvement.
 
 The recording, reference and transcripts are excluded. To time your own WAV after setup, run the following from PowerShell. The first run warms up the engine.
 
@@ -79,7 +83,7 @@ Use [Zig 0.13.0](https://ziglang.org/download/) for Windows x64. With `zig` and 
 
 ## Models and licensing
 
-The engine code is available under the [MIT license](LICENSE). This is an independent implementation.
+The engine code is available under the [MIT license](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for Silero VAD. Product names are trademarks of their owners.
 
 Model files are downloaded separately and retain their own terms.
 

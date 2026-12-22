@@ -3671,12 +3671,16 @@ extern "C" __global__ void pre_dwconv3x3_s2_256(
 
 
 def compile_cubin(ptx_bytes, out_dir):
+    """Compile the kernels for this GPU now. If it fails, the runner does it on its first run."""
+    nvcuda, ctx = None, ctypes.c_void_p()
     try:
-        if not torch.cuda.is_available():
-            return
-        maj, min_ = torch.cuda.get_device_capability(0)
-        torch.cuda.init()
-        nvcuda = ctypes.CDLL("nvcuda.dll")
+        nvcuda = ctypes.WinDLL("nvcuda.dll", winmode=0x800)  # System32 only
+        dev, maj, min_ = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        if (nvcuda.cuInit(0) or nvcuda.cuDeviceGet(ctypes.byref(dev), 0)
+                or nvcuda.cuDeviceGetAttribute(ctypes.byref(maj), 75, dev)
+                or nvcuda.cuDeviceGetAttribute(ctypes.byref(min_), 76, dev)
+                or nvcuda.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev)):  # linking needs a current context
+            raise RuntimeError("no usable CUDA device")
         nvcuda.cuLinkCreate_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
         nvcuda.cuLinkCreate_v2.restype = ctypes.c_int
         nvcuda.cuLinkAddData_v2.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p)]
@@ -3687,18 +3691,22 @@ def compile_cubin(ptx_bytes, out_dir):
         nvcuda.cuLinkDestroy.restype = ctypes.c_int
 
         ls = ctypes.c_void_p()
-        if nvcuda.cuLinkCreate_v2(0, None, None, ctypes.byref(ls)) != 0:
-            return
-        buf = ctypes.create_string_buffer(ptx_bytes)
-        if nvcuda.cuLinkAddData_v2(ls, 1, buf, len(ptx_bytes), b"kernels.ptx", 0, None, None) != 0:
+        if nvcuda.cuLinkCreate_v2(0, None, None, ctypes.byref(ls)):
+            raise RuntimeError("cuLinkCreate failed")
+        try:
+            buf = ctypes.create_string_buffer(ptx_bytes)
+            cp, csz = ctypes.c_void_p(), ctypes.c_size_t()
+            if (nvcuda.cuLinkAddData_v2(ls, 1, buf, len(ptx_bytes), b"kernels.ptx", 0, None, None)
+                    or nvcuda.cuLinkComplete(ls, ctypes.byref(cp), ctypes.byref(csz))):
+                raise RuntimeError("kernel linking failed")
+            (Path(out_dir) / f"kernels_sm{maj.value}{min_.value}.cubin").write_bytes(ctypes.string_at(cp.value, csz.value))
+        finally:
             nvcuda.cuLinkDestroy(ls)
-            return
-        cp, csz = ctypes.c_void_p(), ctypes.c_size_t()
-        if nvcuda.cuLinkComplete(ls, ctypes.byref(cp), ctypes.byref(csz)) == 0:
-            (Path(out_dir) / f"kernels_sm{maj}{min_}.cubin").write_bytes(ctypes.string_at(cp.value, csz.value))
-        nvcuda.cuLinkDestroy(ls)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"Note: kernels will be compiled on the first run ({e}).")
+    finally:
+        if ctx.value:
+            nvcuda.cuCtxDestroy_v2(ctx)
 
 
 def compile_ptx(src_str, ptx_path):
@@ -3879,11 +3887,11 @@ def build_encoder_weights(kvs, t, out_dir):
 
     def add_i8_g64(prefix, w_pt):
         n_out, k_in = w_pt.shape
-        wf = w_pt.float().cuda().reshape(n_out, k_in // 64, 64)
+        wf = w_pt.float().reshape(n_out, k_in // 64, 64)
         sc = wf.abs().amax(dim=2, keepdim=True).clamp(min=1e-6) / 127.0
         wi = torch.clamp(torch.round(wf / sc), -127, 127).to(torch.int8).reshape(n_out, k_in)
-        add_arr(f"{prefix}_wi", wi.cpu().numpy())
-        add_arr(f"{prefix}_sc", sc.squeeze(2).t().contiguous().cpu().numpy().astype(np.float32))
+        add_arr(f"{prefix}_wi", wi.numpy())
+        add_arr(f"{prefix}_sc", sc.squeeze(2).t().contiguous().numpy().astype(np.float32))
 
     add_arr("enc_cos", np.cos(frq).astype(np.float16))
     add_arr("enc_sin", np.sin(frq).astype(np.float16))
@@ -3957,11 +3965,11 @@ def build_decoder_weights(kvs, t, out_dir):
 
     def add_i8_g64(prefix, w_pt):
         n_out, k_in = w_pt.shape
-        wf = w_pt.float().cuda().reshape(n_out, k_in // 64, 64)
+        wf = w_pt.float().reshape(n_out, k_in // 64, 64)
         sc = wf.abs().amax(dim=2, keepdim=True).clamp(min=1e-6) / 127.0
         wi = torch.clamp(torch.round(wf / sc), -127, 127).to(torch.int8).reshape(n_out, k_in)
-        add_arr(f"{prefix}_wi", wi.cpu().numpy())
-        add_arr(f"{prefix}_sc", sc.squeeze(2).t().contiguous().cpu().numpy().astype(np.float32))
+        add_arr(f"{prefix}_wi", wi.numpy())
+        add_arr(f"{prefix}_sc", sc.squeeze(2).t().contiguous().numpy().astype(np.float32))
 
     add_arr("dec_cos", np.cos(freqs).astype(np.float16))
     add_arr("dec_sin", np.sin(freqs).astype(np.float16))

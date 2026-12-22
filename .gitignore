@@ -4,6 +4,7 @@
 !/.gitattributes
 !/LICENSE
 !/README.md
+!/THIRD_PARTY_NOTICES.md
 !/asr_runner.cpp
 !/prepare_engines.py
 !/fetch_models.py
